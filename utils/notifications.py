@@ -3,6 +3,7 @@ from aiogram.exceptions import TelegramForbiddenError
 
 from config import settings
 from logs.logger import logger
+from utils.securify_logs import filter_sensitive_data
 from utils.time_helpers import get_timestamp
 
 
@@ -41,8 +42,10 @@ async def notify_owner_about_error(
         if message_id:
             text += f"<b>Message ID:</b> <code>{message_id}</code>\n"
 
+        # Filter sensitive data from error description before including in notification
+        safe_description = filter_sensitive_data(error_description)
         text += (
-            f"\n<b>Error Description:</b>\n<pre>{error_description}</pre>\n\n"
+            f"\n<b>Error Description:</b>\n<pre>{safe_description}</pre>\n\n"
             f"<code>{get_timestamp()}</code>"
         )
 
@@ -52,4 +55,5 @@ async def notify_owner_about_error(
     except TelegramForbiddenError:
         logger.error("[Notify] Cannot send notification - owner blocked bot")
     except Exception as e:
-        logger.error(f"[Notify] Failed to send notification: {e}")
+        safe_error = filter_sensitive_data(str(e))
+        logger.error(f"[Notify] Failed to send notification: {safe_error}")
