@@ -31,8 +31,9 @@ htmlcov/
 *~
 
 # Logs
-*.log
-logs/
+**/*.log
+logs/*
+!logs/*.py
 
 # Database (runtime data)
 database/base/*.db

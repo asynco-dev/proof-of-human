@@ -1,64 +1,31 @@
-from aiogram import BaseMiddleware
-from aiogram.types import Message, ErrorEvent
+from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError
-from typing import Any, Callable, Dict, Awaitable
-from config import settings
+from aiogram.types import Chat, ErrorEvent
+
 from logs.logger import logger
-from utils.securify_logs import filter_sensitive_data
+from utils.notifications import format_error_description, send_owner_error
 
 
-# ~~~~ EVENT TYPE ~~~~
-Event = Message | ErrorEvent
+async def handle_update_error(event: ErrorEvent, bot: Bot, event_chat: Chat | None = None) -> None:
+    error = event.exception
+    chat_id = event_chat.id if event_chat else None
+    logger.opt(exception=error).error(
+        "Error processing update {} (chat ID: {})",
+        event.update.update_id,
+        chat_id,
+    )
 
+    chat_info = f"Chat ID: {chat_id}\n" if chat_id is not None else ""
+    description = format_error_description(f"{type(error).__name__}: {error}")
+    if isinstance(error, TelegramForbiddenError):
+        text = (
+            "⚠️ <b>Bot Kicked</b>\n\n"
+            "Bot was kicked from a chat or blocked by a user.\n"
+            f"{chat_info}"
+            f"Error: {description}\n\n"
+            "ℹ️ Settings preserved in database."
+        )
+    else:
+        text = f"🚨 <b>API Error</b>\n\n{chat_info}{description}"
 
-# ~~~~ ERROR HANDLER MIDDLEWARE ~~~~
-class ErrorHandlerMiddleware(BaseMiddleware):
-    """Логирование API ошибок и отправка критических владельцу"""
-
-    async def __call__(
-        self,
-        handler: Callable[[Event, Dict[str, Any]], Awaitable[Any]],
-        event: Event,
-        data: Dict[str, Any]
-    ) -> Any:
-        try:
-            return await handler(event, data)
-        except TelegramForbiddenError as e:
-            chat_info = ""
-            if isinstance(event, ErrorEvent) and hasattr(event, 'update'):
-                update = event.update
-                if hasattr(update, 'chat_id'):
-                    chat_info = f"Chat ID: {update.chat_id}\n"
-            
-            logger.error(f"[ErrorHandler] TelegramForbiddenError: {e}\n{chat_info}")
-
-            if isinstance(event, ErrorEvent):
-                try:
-                    safe_error = filter_sensitive_data(str(e))
-                    await event.bot.send_message(
-                        chat_id=settings.owner_id,
-                        text=f"⚠️ <b>Bot Kicked</b>\n\n"
-                             f"Bot was kicked from a chat or blocked by a user.\n"
-                             f"{chat_info}"
-                             f"Error: {safe_error}\n\n"
-                             f"ℹ️ Settings preserved in database."
-                    )
-                except Exception:
-                    pass
-            
-            return None
-        except Exception as e:
-            safe_error = filter_sensitive_data(str(e))
-            logger.error(f"Error in handler: {safe_error}", exc_info=True)
-
-            if isinstance(event, ErrorEvent):
-                try:
-                    safe_error_filtered = filter_sensitive_data(str(e))
-                    await event.bot.send_message(
-                        chat_id=settings.owner_id,
-                        text=f"🚨 <b>API Error</b>\n\n{safe_error_filtered}"
-                    )
-                except Exception:
-                    pass
-
-            raise
+    await send_owner_error(bot, text)
