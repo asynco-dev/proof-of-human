@@ -224,13 +224,14 @@ class CaptchaTests(unittest.IsolatedAsyncioTestCase):
     async def test_untracked_deletion_is_retried_and_unexpected_error_is_reported(self):
         await self.add_user()
         await self.add_challenge()
-        self.bot.delete_message.side_effect = [RuntimeError("simulated unexpected error"), True]
+        error = "Unexpected deletion error with <angle brackets> & ampersand"
+        self.bot.delete_message.side_effect = [RuntimeError(error), True]
 
         await self.send_message(11)
         await captcha.retry_untracked_deletions(self.bot)
 
         self.assertEqual(self.deleted(), [(CHAT.id, 11), (CHAT.id, 11)])
-        self.notify.assert_awaited_once()
+        self.notify.assert_awaited_once_with(self.bot, "captcha_delete_message_failed", CHAT.id, 11, error)
         self.reply.assert_not_awaited()
 
     async def test_simultaneous_messages_issue_one_challenge_and_remove_followup(self):

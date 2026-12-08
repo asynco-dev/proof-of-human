@@ -1,6 +1,5 @@
 import asyncio
 from datetime import datetime, timedelta
-from html import escape
 import random
 import secrets
 from weakref import WeakValueDictionary
@@ -53,7 +52,7 @@ async def delete_captcha_message(
         error = filter_sensitive_data(str(e))
         logger.error(f"[Captcha] Unexpected deletion error: {context}, error={error}")
         if notify:
-            await notify_owner_about_error(bot, "captcha_delete_message_failed", chat_id, message_id, escape(error))
+            await notify_owner_about_error(bot, "captcha_delete_message_failed", chat_id, message_id, error)
         return DeletionResult.RETRY
 
 
