@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from aiosqlite import connect, OperationalError
+from aiosqlite import Connection, connect
 from config import BASE_PATH, settings
 from logs.logger import logger
 
@@ -23,33 +23,37 @@ class ChatModel:
 
 
 # ~~~~ BASE CREATING ~~~~
+CREATE_CHAT_TABLE = """
+    CREATE TABLE IF NOT EXISTS chat_table (
+        chat_id INTEGER PRIMARY KEY,
+        chat_title TEXT,
+        chat_captcha_enabled INTEGER DEFAULT 1,
+        chat_captcha_timeout INTEGER DEFAULT 10,
+        chat_max_attempts INTEGER DEFAULT 2
+    )
+"""
+
+
 async def create_db() -> None:
     async with connect(BASE_PATH) as db:
-        try:
-            await db.execute("""
-                CREATE TABLE chat_table (
-                    chat_id INTEGER PRIMARY KEY,
-                    chat_title TEXT,
-                    chat_captcha_enabled INTEGER DEFAULT 1,
-                    chat_captcha_timeout INTEGER DEFAULT 10,
-                    chat_max_attempts INTEGER DEFAULT 2
-                )
-            """)
-            await db.commit()
-        except OperationalError:
-            pass
+        await db.execute(CREATE_CHAT_TABLE)
+        await db.commit()
 
 
 # ~~~~ DATA GETTING ~~~~
 async def get_chat(chat_id: int) -> ChatModel | None:
     async with connect(BASE_PATH) as db:
-        cursor = await db.execute(
-            "SELECT chat_id, chat_title, chat_captcha_enabled, chat_captcha_timeout, chat_max_attempts "
-            "FROM chat_table WHERE chat_id = ?",
-            (chat_id,)
-        )
+        return await _get_chat(db, chat_id)
+
+
+async def _get_chat(db: Connection, chat_id: int) -> ChatModel | None:
+    async with db.execute(
+        "SELECT chat_id, chat_title, chat_captcha_enabled, chat_captcha_timeout, chat_max_attempts "
+        "FROM chat_table WHERE chat_id = ?",
+        (chat_id,)
+    ) as cursor:
         row = await cursor.fetchone()
-        return ChatModel(*row) if row else None
+    return ChatModel(*row) if row else None
 
 
 # ~~~~ DATA ADDING ~~~~
@@ -60,21 +64,17 @@ async def add_chat(
     chat_captcha_timeout: int = settings.default_captcha_timeout,
     chat_max_attempts: int = settings.default_max_attempts
 ) -> ChatModel | None:
-    existing_chat = await get_chat(chat_id=chat_id)
-    if existing_chat is not None:
-        return existing_chat
-
     async with connect(BASE_PATH) as db:
         await db.execute(
             "INSERT INTO chat_table (chat_id, chat_title, chat_captcha_enabled, chat_captcha_timeout, chat_max_attempts) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(chat_id) DO NOTHING",
             (chat_id, chat_title, chat_captcha_enabled, chat_captcha_timeout, chat_max_attempts)
         )
-        await db.commit()
-        result = await get_chat(chat_id=chat_id)
+        result = await _get_chat(db, chat_id)
         if result is None:
             logger.error(f"Failed to retrieve chat {chat_id} after insert")
             raise RuntimeError(f"Database inconsistency: chat {chat_id} was inserted but not found")
+        await db.commit()
         return result
 
 
@@ -86,10 +86,12 @@ async def update_chat(field: str, data: str | int, chat_id: int) -> None:
         return logger.error(f"Invalid field name: {field}")
 
     async with connect(BASE_PATH) as db:
-        await db.execute(
+        cursor = await db.execute(
             f"UPDATE chat_table SET {field} = ? WHERE chat_id = ?",
             (data, chat_id)
         )
+        if cursor.rowcount == 0:
+            raise LookupError(f"Chat {chat_id} not found")
         await db.commit()
 
 
@@ -106,9 +108,10 @@ async def get_chats_count() -> int:
 async def migrate_chat_table() -> None:
     """Добавить chat_max_attempts в существующие таблицы"""
     async with connect(BASE_PATH) as db:
-        try:
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(CREATE_CHAT_TABLE)
+        async with db.execute("PRAGMA table_info(chat_table)") as cursor:
+            columns = {column[1] for column in await cursor.fetchall()}
+        if "chat_max_attempts" not in columns:
             await db.execute("ALTER TABLE chat_table ADD COLUMN chat_max_attempts INTEGER DEFAULT 2")
-            await db.commit()
-            logger.info("chat_table migrated: added chat_max_attempts")
-        except OperationalError:
-            pass
+        await db.commit()

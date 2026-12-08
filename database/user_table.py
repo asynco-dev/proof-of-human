@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from aiosqlite import connect, OperationalError
+from aiosqlite import Connection, connect
 from config import BASE_PATH
 from logs.logger import logger
 
@@ -27,36 +27,39 @@ class UserModel:
 
 
 # ~~~~ BASE CREATING ~~~~
+CREATE_USER_TABLE = """
+    CREATE TABLE IF NOT EXISTS user_table (
+        user_id INTEGER PRIMARY KEY,
+        user_username TEXT,
+        user_name TEXT,
+        user_status INTEGER DEFAULT 0,
+        user_first_seen_at TEXT,
+        user_language TEXT,
+        user_is_premium INTEGER
+    )
+"""
+
+
 async def create_db() -> None:
     async with connect(BASE_PATH) as db:
-        try:
-            await db.execute("""
-                CREATE TABLE user_table (
-                    user_id INTEGER PRIMARY KEY,
-                    user_username TEXT,
-                    user_name TEXT,
-                    user_status INTEGER DEFAULT 0,
-                    user_first_seen_at TEXT,
-                    user_language TEXT,
-                    user_is_premium INTEGER
-                )
-            """)
-            await db.commit()
-        except OperationalError:
-            pass
+        await db.execute(CREATE_USER_TABLE)
+        await db.commit()
 
 
 # ~~~~ DATA GETTING ~~~~
 async def get_user(user_id: int) -> UserModel | None:
     async with connect(BASE_PATH) as db:
-        cursor = await db.execute(
-            "SELECT user_id, user_username, user_name, user_status, user_first_seen_at, user_language, "
-            "user_is_premium "
-            "FROM user_table WHERE user_id = ?",
-            (user_id,)
-        )
+        return await _get_user(db, user_id)
+
+
+async def _get_user(db: Connection, user_id: int) -> UserModel | None:
+    async with db.execute(
+        "SELECT user_id, user_username, user_name, user_status, user_first_seen_at, user_language, "
+        "user_is_premium FROM user_table WHERE user_id = ?",
+        (user_id,)
+    ) as cursor:
         row = await cursor.fetchone()
-        return UserModel(*row) if row else None
+    return UserModel(*row) if row else None
 
 
 # ~~~~ DATA ADDING ~~~~
@@ -68,20 +71,20 @@ async def add_user(
     user_language: str,
     user_is_premium: int | None = None
 ) -> UserModel:
-    """Добавить нового пользователя с аналитическими данными."""
+    """Добавить пользователя с аналитическими данными или вернуть существующую запись."""
     async with connect(BASE_PATH) as db:
         await db.execute(
             "INSERT INTO user_table (user_id, user_username, user_name, user_status, user_first_seen_at, "
             "user_language, user_is_premium) "
-            "VALUES (?, ?, ?, 0, ?, ?, ?)",
+            "VALUES (?, ?, ?, 0, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING",
             (user_id, user_username, user_name, user_first_seen_at, user_language,
              user_is_premium)
         )
-        await db.commit()
-        result = await get_user(user_id=user_id)
+        result = await _get_user(db, user_id)
         if result is None:
             logger.error(f"[UserTable] Failed to retrieve user {user_id} after insert")
             raise RuntimeError(f"Database inconsistency: user {user_id} was inserted but not found")
+        await db.commit()
         return result
 
 
@@ -96,10 +99,12 @@ async def update_user(field: str, data: str | int | None, user_id: int) -> None:
         return logger.error(f"[UserTable] Invalid field name: {field}")
 
     async with connect(BASE_PATH) as db:
-        await db.execute(
+        cursor = await db.execute(
             f"UPDATE user_table SET {field} = ? WHERE user_id = ?",
             (data, user_id)
         )
+        if cursor.rowcount == 0:
+            raise LookupError(f"User {user_id} not found")
         await db.commit()
 
 
@@ -107,21 +112,13 @@ async def update_user(field: str, data: str | int | None, user_id: int) -> None:
 async def migrate_user_table() -> None:
     """Добавить колонку is_premium для аналитики"""
     async with connect(BASE_PATH) as db:
-        try:
-            # Проверяем существующие колонки
-            cursor = await db.execute("PRAGMA table_info(user_table)")
-            columns = await cursor.fetchall()
-            column_names = {col[1] for col in columns}
-            
-            # Добавляем user_is_premium если отсутствует
-            if "user_is_premium" not in column_names:
-                await db.execute("ALTER TABLE user_table ADD COLUMN user_is_premium INTEGER")
-                logger.info("[UserTable] Migration: added user_is_premium column")
-            
-            await db.commit()
-            logger.info("[UserTable] Migration completed successfully")
-        except OperationalError as e:
-            logger.warning(f"[UserTable] Migration warning: {e}")
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(CREATE_USER_TABLE)
+        async with db.execute("PRAGMA table_info(user_table)") as cursor:
+            columns = {column[1] for column in await cursor.fetchall()}
+        if "user_is_premium" not in columns:
+            await db.execute("ALTER TABLE user_table ADD COLUMN user_is_premium INTEGER")
+        await db.commit()
 
 
 # ~~~~ STATISTICS ~~~~
