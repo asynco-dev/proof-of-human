@@ -1,21 +1,20 @@
-from datetime import datetime
-from aiogram import BaseMiddleware
+from typing import Any, Awaitable, Callable
+
+from aiogram import BaseMiddleware, Bot
+from aiogram.enums import ChatMemberStatus, ContentType
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.types import Message, TelegramObject
-from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
-from typing import Any, Callable, Dict, Awaitable
-from aiogram.enums import ChatMemberStatus
-from aiogram.enums.content_type import ContentType
+from aiosqlite import IntegrityError
+
+from database.captcha_table import get_captchas_for_user
+from database.user_table import add_user, get_user
 from logs.logger import logger
-from database.user_table import get_user, add_user, update_user
-from database.captcha_table import get_captchas_for_user, delete_captcha
-from database.chat_table import get_chat
-from utils.captcha import send_captcha
-from utils.time_helpers import get_timestamp, is_expired
-from utils.helpers import is_bot_admin, delete_message_safe
+from tasks.cleanup import cleanup_captcha
+from utils.captcha import captcha_lock, delete_captcha_message, get_captcha_chat, queue_message_deletion, send_captcha
+from utils.helpers import DeletionResult
 from utils.securify_logs import filter_sensitive_data
+from utils.time_helpers import get_timestamp, is_expired
 
-
-# Сервисные типы сообщений, которые нужно игнорировать
 SERVICE_CONTENT_TYPES = {
     ContentType.NEW_CHAT_MEMBERS,
     ContentType.LEFT_CHAT_MEMBER,
@@ -41,89 +40,62 @@ SERVICE_CONTENT_TYPES = {
 }
 
 
-# ~~~~ EVENT TYPE ~~~~
-Event = Message
+ADMIN_STATUSES = {ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR}
 
 
-# ~~~~ VERIFICATION MIDDLEWARE ~~~~
 class VerificationMiddleware(BaseMiddleware):
-    """Проверка верификации пользователя"""
-
     async def __call__(
         self,
-        handler: Callable[[TelegramObject, Dict[str, Any]], Awaitable[Any]],
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
         event: TelegramObject,
-        data: Dict[str, Any]
+        data: dict[str, Any],
     ) -> Any:
-        if not isinstance(event, Message):
-            return await handler(event, data)
-
-        # Игнорируем сервисные сообщения (вступление, выход, закрепление и т.д.)
-        if event.content_type in SERVICE_CONTENT_TYPES:
+        if not isinstance(event, Message) or event.content_type in SERVICE_CONTENT_TYPES:
             return await handler(event, data)
 
         chat = event.chat
         user = event.from_user
-
-        if chat.type == "private":
-            return await handler(event, data)
-
-        if user is None:
-            return await handler(event, data)
-
         bot = data.get("bot")
-        if bot is not None:
-            try:
-                bot_member = await bot.get_chat_member(chat_id=chat.id, user_id=bot.id)
-                if bot_member.status not in (ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR):
-                    if event.text and (event.text.startswith("/start") or event.text.startswith("/settings")):
-                        return await handler(event, data)
-                    return
-            except TelegramForbiddenError:
-                return
-            except Exception as e:
-                logger.error(f"[Verification] Error checking bot admin status: {e}")
-        if bot is not None:
-            try:
+        if bot is None or chat.type == "private" or user is None or user.is_bot:
+            return await handler(event, data)
+        if event.is_automatic_forward or (event.sender_chat and (
+            event.sender_chat.type == "channel" or event.sender_chat.id == chat.id
+        )):
+            return await handler(event, data)
+
+        try:
+            bot_member = await bot.get_chat_member(chat_id=chat.id, user_id=bot.id)
+            bot_is_admin = bot_member.status in ADMIN_STATUSES
+            lacks_delete_rights = (
+                chat.type == "supergroup"
+                and bot_member.status == ChatMemberStatus.ADMINISTRATOR
+                and not bot_member.can_delete_messages
+            )
+            member = None
+            if bot_is_admin and not lacks_delete_rights:
                 member = await bot.get_chat_member(chat_id=chat.id, user_id=user.id)
-                if member.status in (ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR):
-                    db_admin = await get_user(user_id=user.id)
-                    if db_admin is None:
-                        try:
-                            db_admin = await add_user(
-                                user_id=user.id,
-                                user_username=user.username or "",
-                                user_name=user.full_name,
-                                user_first_seen_at=get_timestamp(),
-                                user_language=user.language_code or ""
-                            )
-                        except RuntimeError as e:
-                            logger.error(f"[Verification] Failed to add admin {user.id} to database: {e}")
-                            return await handler(event, data)
-                        await update_user(field="user_status", data=1, user_id=user.id)
-                    elif db_admin.user_status != 1:
-                        await update_user(field="user_status", data=1, user_id=user.id)
-                    return await handler(event, data)
-            except TelegramForbiddenError:
-                return
-            except Exception as e:
-                logger.error(f"[Verification] Error checking admin status: {e}")
-
-        if event.sender_chat and event.sender_chat.type == "channel":
+        except TelegramForbiddenError:
+            return
+        except Exception as e:
+            logger.error(f"[Verification] Could not check chat membership: chat_id={chat.id}, "
+                         f"error={filter_sensitive_data(str(e))}")
             return await handler(event, data)
 
-        if event.is_automatic_forward:
+        if not bot_is_admin and not (event.text and event.text.startswith(("/start", "/settings"))):
+            return
+        if member is None or member.status in ADMIN_STATUSES:
             return await handler(event, data)
 
-        if user.is_bot:
+        async with captcha_lock(user.id):
+            should_handle = await self._verify_message(event, bot)
+        if should_handle:
             return await handler(event, data)
 
+    async def _verify_message(self, message: Message, bot: Bot) -> bool:
+        chat = message.chat
+        user = message.from_user
         db_user = await get_user(user_id=user.id)
-
         if db_user is None:
-            # Получаем аналитические данные о пользователе
-            is_premium = 1 if user.is_premium else 0
-            
             try:
                 db_user = await add_user(
                     user_id=user.id,
@@ -131,72 +103,34 @@ class VerificationMiddleware(BaseMiddleware):
                     user_name=user.full_name,
                     user_first_seen_at=get_timestamp(),
                     user_language=user.language_code or "",
-                    user_is_premium=is_premium
+                    user_is_premium=int(bool(user.is_premium)),
                 )
-                logger.info(
-                    f"[Verification] Added user with analytics: user_id={user.id}, "
-                    f"is_premium={is_premium}"
-                )
-            except RuntimeError as e:
-                logger.error(f"[Verification] Failed to add user {user.id} to database: {e}, skipping message")
-                return
+            except IntegrityError:
+                db_user = await get_user(user_id=user.id)
+                if db_user is None:
+                    raise
 
         if db_user.user_status == 1:
-            return await handler(event, data)
+            return True
 
-        # Получаем все активные капчи для пользователя в этом чате
-        existing_captchas = await get_captchas_for_user(captcha_user_id=user.id, captcha_chat_id=chat.id)
-        
-        if existing_captchas:
-            # Проверяем, есть ли среди них истёкшие
-            expired_captchas = [c for c in existing_captchas if is_expired(c.captcha_expires_at)]
-            active_captchas = [c for c in existing_captchas if not is_expired(c.captcha_expires_at)]
-            
-            # Удаляем истёкшие капчи (сообщения и записи из БД)
-            for expired_captcha in expired_captchas:
-                # Удаляем сообщение капчи
-                try:
-                    delete_message_safe(
-                        bot=bot,
-                        chat_id=chat.id,
-                        message_id=expired_captcha.captcha_message_id,
-                        log_context=f"expired_captcha_id={expired_captcha.captcha_id}"
-                    )
-                except Exception:
-                    pass
+        db_chat = await get_captcha_chat(message)
+        if db_chat is None or not db_chat.chat_captcha_enabled:
+            return True
 
-                # Удаляем сообщение пользователя (если есть)
-                if expired_captcha.captcha_user_message_id:
-                    try:
-                        delete_message_safe(
-                            bot=bot,
-                            chat_id=chat.id,
-                            message_id=expired_captcha.captcha_user_message_id,
-                            log_context=f"expired_captcha_id={expired_captcha.captcha_id}, user_message"
-                        )
-                    except Exception:
-                        pass
+        captchas = await get_captchas_for_user(captcha_user_id=user.id, captcha_chat_id=chat.id)
+        expired = [captcha for captcha in captchas if is_expired(captcha.captcha_expires_at)]
+        has_active = len(expired) < len(captchas)
+        if has_active:
+            result = await delete_captcha_message(bot, chat.id, message.message_id)
+            if result is DeletionResult.RETRY:
+                queue_message_deletion(chat.id, message.message_id)
+        else:
+            try:
+                await send_captcha(message, bot, chat=db_chat)
+            except Exception as e:
+                error = filter_sensitive_data(str(e))
+                logger.error(f"[Verification] Could not issue captcha: user_id={user.id}, chat_id={chat.id}, error={error}")
 
-                # Удаляем запись из БД
-                try:
-                    await delete_captcha(captcha_id=expired_captcha.captcha_id)
-                except Exception:
-                    pass
-            
-            # Если есть активные капчи - удаляем текущее сообщение пользователя
-            if active_captchas:
-                try:
-                    await event.delete()
-                except (TelegramForbiddenError, TelegramBadRequest, Exception):
-                    pass
-                return
-        
-        # Создаём новую капчу
-        try:
-            captcha = await send_captcha(message=event, bot=bot)
-            return 
-        except Exception as e:
-            logger.error(
-                f"[Verification] Error sending captcha: user_id={user.id}, chat_id={chat.id}, "
-                f"error_type={type(e).__name__}, error={e}"
-            )
+        for captcha in expired:
+            await cleanup_captcha(bot, captcha)
+        return False

@@ -1,15 +1,25 @@
-import secrets
-import random
+import asyncio
 from datetime import datetime, timedelta
-from aiogram.types import Message
+from html import escape
+import random
+import secrets
+from weakref import WeakValueDictionary
+
+from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError
+from aiogram.types import Message, ReplyParameters
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from database.captcha_table import add_captcha, CaptchaModel
-from database.chat_table import get_chat, add_chat
+from aiosqlite import IntegrityError
+
 from config import settings
-from utils.helpers import get_chat_title
-from utils.emoji_descriptions import EMOJI_DESCRIPTIONS
+from database.captcha_table import CaptchaModel, add_captcha
+from database.chat_table import ChatModel, add_chat, get_chat
 from logs.logger import logger
+from utils.emoji_descriptions import EMOJI_DESCRIPTIONS
+from utils.helpers import DeletionResult, delete_message_safe, get_chat_title
+from utils.notifications import notify_owner_about_error
+from utils.securify_logs import filter_sensitive_data
+from utils.time_helpers import get_timestamp
 
 
 CAPTCHA_PROMPTS = [
@@ -21,129 +31,107 @@ CAPTCHA_PROMPTS = [
     "Покажите эмодзи:",
 ]
 
+_captcha_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_pending_deletions: set[tuple[int, int]] = set()
 
-# ~~~~ SEND CAPTCHA ~~~~
-async def send_captcha(message: Message, bot) -> CaptchaModel | None:
-    """
-    Отправка капчи пользователю.
-    
-    Returns:
-        CaptchaModel: созданная капча
-        None: если отправка не удалась или капча отключена
-    
-    Raises:
-        RuntimeError: если не удалось сохранить капчу в БД (после успешной отправки в Telegram)
-    """
+
+def captcha_lock(user_id: int) -> asyncio.Lock:
+    lock = _captcha_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _captcha_locks[user_id] = lock
+    return lock
+
+
+async def delete_captcha_message(
+    bot: Bot, chat_id: int, message_id: int, *, notify: bool = True
+) -> DeletionResult:
+    context = f"chat_id={chat_id}, message_id={message_id}"
+    try:
+        return await delete_message_safe(bot, chat_id, message_id, log_context=context)
+    except Exception as e:
+        error = filter_sensitive_data(str(e))
+        logger.error(f"[Captcha] Unexpected deletion error: {context}, error={error}")
+        if notify:
+            await notify_owner_about_error(bot, "captcha_delete_message_failed", chat_id, message_id, escape(error))
+        return DeletionResult.RETRY
+
+
+def queue_message_deletion(chat_id: int, message_id: int) -> None:
+    _pending_deletions.add((chat_id, message_id))
+
+
+async def retry_untracked_deletions(bot: Bot) -> None:
+    for chat_id, message_id in tuple(_pending_deletions):
+        if await delete_captcha_message(bot, chat_id, message_id, notify=False) is not DeletionResult.RETRY:
+            _pending_deletions.discard((chat_id, message_id))
+
+
+async def get_captcha_chat(message: Message) -> ChatModel | None:
     chat_id = message.chat.id
-    user_id = message.from_user.id
-    user_message_id = message.message_id
-
-
-
-    # Получаем или создаём чат
     chat = await get_chat(chat_id=chat_id)
-
     if chat is None:
         try:
-            chat = await add_chat(chat_id=chat_id, chat_title=get_chat_title(message.chat))
-        except RuntimeError as e:
-            logger.error(
-                f"[Captcha] Failed to create chat in database: chat_id={chat_id}, error={e}"
-            )
-            return None
+            return await add_chat(chat_id=chat_id, chat_title=get_chat_title(message.chat))
+        except IntegrityError:
+            # Another user in the same chat may have registered it concurrently.
+            chat = await get_chat(chat_id=chat_id)
+            if chat is None:
+                raise
+    return chat
 
-    if chat.chat_captcha_enabled == 0:
+
+async def send_captcha(message: Message, bot: Bot, *, chat: ChatModel | None = None) -> CaptchaModel | None:
+    if chat is None:
+        chat = await get_captcha_chat(message)
+    if chat is None or not chat.chat_captcha_enabled:
         return None
 
-    # Генерируем параметры капчи
-    expires_at = (datetime.now() + timedelta(seconds=chat.chat_captcha_timeout)).strftime("%Y-%m-%d %H:%M:%S")
-    correct_token = secrets.token_urlsafe(16)
-    correct_emoji = secrets.SystemRandom().choice(settings.captcha_emojis)
-
-    emoji_options = secrets.SystemRandom().sample(settings.captcha_emojis, k=6)
-    if correct_emoji not in emoji_options:
-        emoji_options[0] = correct_emoji
-    secrets.SystemRandom().shuffle(emoji_options)
-
-    buttons = []
-    for emoji in emoji_options:
-        if emoji == correct_emoji:
-            token = correct_token
-        else:
-            token = secrets.token_urlsafe(16)
-        buttons.append((emoji, f"captcha:verify:{token}:{user_id}:{chat_id}"))
+    chat_id = message.chat.id
+    user_id = message.from_user.id
+    rng = secrets.SystemRandom()
+    emojis = rng.sample(settings.captcha_emojis, k=6)
+    correct_emoji = rng.choice(emojis)
 
     builder = InlineKeyboardBuilder()
-    for text, callback_data in buttons:
-        builder.button(text=text, callback_data=callback_data)
+    for emoji in emojis:
+        # Keep the existing payload shape within 64 bytes for 52-bit Telegram IDs.
+        token = secrets.token_urlsafe(10)
+        if emoji == correct_emoji:
+            correct_token = token
+        builder.button(text=emoji, callback_data=f"captcha:verify:{token}:{user_id}:{chat_id}")
     builder.adjust(3)
-    keyboard = builder.as_markup()
 
     prompt = random.choice(CAPTCHA_PROMPTS)
     description = EMOJI_DESCRIPTIONS.get(correct_emoji, correct_emoji)
     text = (
-        f"🔒 <b>Верификация</b>\n\n"
+        "🔒 <b>Верификация</b>\n\n"
         f"{prompt} {description}\n"
         f"У вас есть {chat.chat_captcha_timeout} секунд."
     )
 
-    # Отправляем сообщение в Telegram
-    captcha_message = None
     try:
-        captcha_message = await message.reply(text=text, reply_markup=keyboard)
+        captcha_message = await message.answer(
+            text=text,
+            reply_markup=builder.as_markup(),
+            reply_parameters=ReplyParameters(message_id=message.message_id, allow_sending_without_reply=True),
+        )
     except TelegramForbiddenError:
-        logger.warning(
-            f"[Captcha] TelegramForbiddenError when sending captcha: "
-            f"chat_id={chat_id}, user_id={user_id}"
-        )
         return None
-    except Exception as e:
-        logger.error(
-            f"[Captcha] Error sending captcha to Telegram: "
-            f"chat_id={chat_id}, user_id={user_id}, error={e}"
-        )
-        raise
 
-    # Сохраняем в БД
+    expires_at = get_timestamp(datetime.now() + timedelta(seconds=chat.chat_captcha_timeout))
     try:
-        captcha = await add_captcha(
+        return await add_captcha(
             captcha_user_id=user_id,
             captcha_chat_id=chat_id,
             captcha_expires_at=expires_at,
             captcha_payload=correct_token,
             captcha_message_id=captcha_message.message_id,
             captcha_correct_emoji=correct_emoji,
-            captcha_user_message_id=user_message_id,
-            captcha_attempts=0
+            captcha_user_message_id=message.message_id,
         )
-        return captcha
-        
-    except RuntimeError as e:
-        # БД упала после отправки сообщения - нужно удалить сообщение из чата
-        logger.error(
-            f"[Captcha] Database error after sending message: "
-            f"chat_id={chat_id}, captcha_message_id={captcha_message.message_id}, error={e}"
-        )
-        
-        # Пытаемся удалить отправленное сообщение
-        try:
-            await captcha_message.delete()
-            logger.info(
-                f"[Captcha] Cleaned up orphaned message after DB error: "
-                f"chat_id={chat_id}, message_id={captcha_message.message_id}"
-            )
-        except TelegramForbiddenError:
-            logger.warning(
-                f"[Captcha] Cannot delete orphaned message (no permissions): "
-                f"chat_id={chat_id}, message_id={captcha_message.message_id}"
-            )
-        except Exception as cleanup_error:
-            logger.error(
-                f"[Captcha] Failed to cleanup orphaned message: "
-                f"chat_id={chat_id}, message_id={captcha_message.message_id}, error={cleanup_error}"
-            )
-        
-        # Перевыбрасываем RuntimeError
-        raise RuntimeError(
-            f"Failed to save captcha to database after sending message: {e}"
-        ) from e
+    except Exception:
+        result = await delete_captcha_message(bot, chat_id, captcha_message.message_id)
+        if result is DeletionResult.RETRY:
+            queue_message_deletion(chat_id, captcha_message.message_id)
+        raise

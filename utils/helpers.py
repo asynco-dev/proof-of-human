@@ -1,8 +1,15 @@
-from datetime import datetime
+from enum import Enum
+from time import monotonic
 from aiogram import Bot
 from aiogram.types import Chat, CallbackQuery
 from aiogram.enums import ChatMemberStatus
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from logs.logger import logger
 
 
@@ -88,39 +95,45 @@ async def safe_callback_answer(callback: CallbackQuery, text: str = "", show_ale
             raise
 
 
-# ~~~~ SAFE MESSAGE DELETION ~~~~
-async def delete_message_safe(bot: Bot, chat_id: int, message_id: int, log_context: str = "") -> bool:
-    """
-    Безопасное удаление сообщения с обработкой известных ошибок Telegram.
+class DeletionResult(Enum):
+    DELETED = "deleted"
+    MISSING = "missing"
+    UNAVAILABLE = "unavailable"
+    RETRY = "retry"
 
-    Параметры:
-        bot (Bot): экземпляр бота
-        chat_id (int): Telegram ID чата
-        message_id (int): Telegram ID сообщения
-        log_context (str): дополнительный контекст для логов
 
-    Возвращает:
-        bool: True если сообщение удалено успешно, False если удалить невозможно (не найдено, нет прав и т.д.)
-    """
+_delete_after = 0.0
+
+
+async def delete_message_safe(bot: Bot, chat_id: int, message_id: int, log_context: str = "") -> DeletionResult:
+    """Distinguish deleted, already absent, and unavailable messages from retries."""
+    global _delete_after
+    if monotonic() < _delete_after:
+        return DeletionResult.RETRY
+
     try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-        return True
+        if await bot.delete_message(chat_id=chat_id, message_id=message_id):
+            return DeletionResult.DELETED
+        logger.warning(f"[Delete] Telegram returned False: {log_context}")
+        return DeletionResult.RETRY
     except TelegramBadRequest as e:
         error_msg = str(e).lower()
-        # Известные случаи, когда удаление невозможно - не считаем критичным
-        if "message to delete not found" in error_msg:
-            logger.info(f"[Delete] Message already deleted: {log_context}")
-            return False
-        if "message can't be deleted" in error_msg:
-            logger.info(f"[Delete] Cannot delete message (permissions/time): {log_context}")
-            return False
-        if "message_id_invalid" in error_msg:
-            logger.info(f"[Delete] Invalid message ID: {log_context}")
-            return False
+        if "message to delete not found" in error_msg or "message_id_invalid" in error_msg:
+            return DeletionResult.MISSING
+        if any(reason in error_msg for reason in (
+            "message can't be deleted", "not enough rights", "chat not found",
+        )):
+            return DeletionResult.UNAVAILABLE
         raise
     except TelegramForbiddenError:
-        logger.info(f"[Delete] Forbidden: {log_context}")
-        return False
+        return DeletionResult.UNAVAILABLE
+    except TelegramRetryAfter as e:
+        _delete_after = max(_delete_after, monotonic() + e.retry_after)
+        logger.warning(f"[Delete] Telegram rate limit, retry after {e.retry_after}s: {log_context}")
+        return DeletionResult.RETRY
+    except (TelegramNetworkError, TelegramServerError) as e:
+        logger.warning(f"[Delete] Telegram deletion deferred ({type(e).__name__}): {log_context}")
+        return DeletionResult.RETRY
 
 
-__all__ = ["is_admin", "is_bot_admin", "get_chat_title", "safe_callback_answer", "delete_message_safe"]
+__all__ = ["is_admin", "is_bot_admin", "get_chat_title", "safe_callback_answer", "delete_message_safe", "DeletionResult"]

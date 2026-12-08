@@ -1,124 +1,47 @@
 import asyncio
-from aiosqlite import connect
+
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
+
+from database.captcha_table import CaptchaModel, delete_captcha, get_captcha
+from database.captcha_verification import get_expired_captchas
 from logs.logger import logger
-from utils.helpers import delete_message_safe
+from utils.captcha import captcha_lock, delete_captcha_message, retry_untracked_deletions
+from utils.helpers import DeletionResult
 from utils.securify_logs import filter_sensitive_data
-from config import BASE_PATH
-from database.captcha_table import delete_captcha
-from utils.time_helpers import get_timestamp
-from utils.notifications import notify_owner_about_error
 
 
-# ~~~~ CAPTCHA CLEANUP ~~~~
+async def cleanup_captcha(bot: Bot, captcha: CaptchaModel, *, notify: bool = True) -> None:
+    retry = False
+    for message_id in (captcha.captcha_message_id, captcha.captcha_user_message_id):
+        if message_id:
+            result = await delete_captcha_message(bot, captcha.captcha_chat_id, message_id, notify=notify)
+            retry |= result is DeletionResult.RETRY
+
+    if not retry:
+        try:
+            await delete_captcha(captcha_id=captcha.captcha_id)
+        except Exception as e:
+            error = filter_sensitive_data(str(e))
+            logger.error(f"[Cleanup] Could not delete captcha record: captcha_id={captcha.captcha_id}, error={error}")
+
+
 async def cleanup_expired_captchas(bot: Bot, stop_event: asyncio.Event) -> None:
-    """
-    Фоновая задача для удаления истекших капч с graceful shutdown.
-    
-    Для каждой истёкшей капчи:
-    1. Удаляет сообщение капчи из чата
-    2. Удаляет сообщение пользователя (если есть)
-    3. Удаляет запись из БД
-    
-    При ошибках удаления сообщений логирует детали, но всё равно удаляет запись из БД
-    (чтобы не оставлять "зомби"-записи).
-    """
+    """Retry deletions for expired or retired CAPTCHA records until shutdown."""
     while not stop_event.is_set():
-        now = get_timestamp()
+        try:
+            await retry_untracked_deletions(bot)
+            for captcha in await get_expired_captchas():
+                if stop_event.is_set():
+                    break
+                async with captcha_lock(captcha.captcha_user_id):
+                    # Verification can retire this row and preserve its triggering message.
+                    current = await get_captcha(captcha_id=captcha.captcha_id)
+                    if current is not None:
+                        await cleanup_captcha(bot, current, notify=False)
+        except Exception as e:
+            logger.error(f"[Cleanup] Error in cleanup cycle: {filter_sensitive_data(str(e))}")
 
         try:
-            async with connect(BASE_PATH) as db:
-                cursor = await db.execute(
-                    "SELECT captcha_id, captcha_user_id, captcha_chat_id, captcha_message_id, captcha_user_message_id "
-                    "FROM captcha_table WHERE captcha_expires_at < ?",
-                    (now,)
-                )
-                expired_captchas = await cursor.fetchall()
-
-            expired_list = list(expired_captchas)
-            if expired_list:
-                logger.info(f"[Cleanup] Found {len(expired_list)} expired captchas")
-
-            for captcha_id, captcha_user_id, captcha_chat_id, captcha_message_id, captcha_user_message_id in expired_captchas:
-                if stop_event.is_set():
-                    logger.info("[Cleanup] Stop event received, breaking cleanup loop")
-                    break
-
-                # Удаляем сообщение капчи
-                captcha_deleted = False
-                try:
-                    await delete_message_safe(
-                        bot=bot,
-                        chat_id=captcha_chat_id,
-                        message_id=captcha_message_id,
-                        log_context=f"captcha_id={captcha_id}"
-                    )
-                    captcha_deleted = True
-                except Exception as e:
-                    error_msg = filter_sensitive_data(str(e))
-                    logger.error(
-                        f"[Cleanup] Error deleting captcha message: "
-                        f"captcha_id={captcha_id}, chat_id={captcha_chat_id}, message_id={captcha_message_id}, "
-                        f"error={error_msg}"
-                    )
-                    await notify_owner_about_error(
-                        bot=bot,
-                        error_type="cleanup_delete_captcha_failed",
-                        chat_id=captcha_chat_id,
-                        message_id=captcha_message_id,
-                        error_description=f"Failed to delete captcha message: {error_msg}"
-                    )
-
-                # Удаляем сообщение пользователя
-                user_message_deleted = False
-                if captcha_user_message_id:
-                    try:
-                        await delete_message_safe(
-                            bot=bot,
-                            chat_id=captcha_chat_id,
-                            message_id=captcha_user_message_id,
-                            log_context=f"captcha_id={captcha_id}, user_message"
-                        )
-                        user_message_deleted = True
-                    except Exception as e:
-                        error_msg = filter_sensitive_data(str(e))
-                        logger.error(
-                            f"[Cleanup] Error deleting user message: "
-                            f"captcha_id={captcha_id}, chat_id={captcha_chat_id}, user_message_id={captcha_user_message_id}, "
-                            f"error={error_msg}"
-                        )
-                        await notify_owner_about_error(
-                            bot=bot,
-                            error_type="cleanup_delete_user_message_failed",
-                            chat_id=captcha_chat_id,
-                            message_id=captcha_user_message_id,
-                            error_description=f"Failed to delete user message: {error_msg}"
-                        )
-
-                # Удаляем запись из БД в любом случае
-                try:
-                    deleted = await delete_captcha(captcha_id=captcha_id)
-                    if deleted:
-                        logger.info(
-                            f"[Cleanup] Deleted captcha record from DB: captcha_id={captcha_id}, "
-                            f"captcha_message_deleted={captcha_deleted}, user_message_deleted={user_message_deleted}"
-                        )
-                    else:
-                        logger.warning(
-                            f"[Cleanup] Captcha record not found in DB (already deleted?): captcha_id={captcha_id}"
-                        )
-                except Exception as e:
-                    logger.error(
-                        f"[Cleanup] Error deleting captcha from DB: "
-                        f"captcha_id={captcha_id}, error_type={type(e).__name__}, error={e}"
-                    )
-
-        except Exception as e:
-            logger.error(f"[Cleanup] Error in cleanup cycle: error_type={type(e).__name__}, error={e}")
-        
-        # Sleep for 10 seconds or until stop_event is set
-        for _ in range(10):
-            if stop_event.is_set():
-                break
-            await asyncio.sleep(1)
+            await asyncio.wait_for(stop_event.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            pass
