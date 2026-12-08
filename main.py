@@ -6,7 +6,7 @@ from aiogram.client.default import DefaultBotProperties
 from logs.logger import configure_standard_logging, logger
 
 from config import settings
-from database.captcha_table import create_db as create_captcha_db, migrate_captcha_table, migrate_captcha_table_v2
+from database.captcha_table import create_db as create_captcha_db
 from database.chat_table import create_db as create_chat_db, migrate_chat_table
 from database.user_table import create_db as create_user_db, migrate_user_table
 from handlers.captcha import captcha_router
@@ -26,8 +26,6 @@ async def create_databases() -> None:
     await create_captcha_db()
     await create_chat_db()
 
-    await migrate_captcha_table_v2()  # Новая миграция для captcha_id
-    await migrate_captcha_table()  # Старая миграция для captcha_attempts
     await migrate_chat_table()
     await migrate_user_table()  # Миграция для аналитики (is_premium, rating)
 
