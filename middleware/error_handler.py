@@ -4,6 +4,7 @@ from aiogram.exceptions import TelegramForbiddenError
 from typing import Any, Callable, Dict, Awaitable
 from config import settings
 from logs.logger import logger
+from utils.securify_logs import filter_sensitive_data
 
 
 # ~~~~ EVENT TYPE ~~~~
@@ -33,12 +34,13 @@ class ErrorHandlerMiddleware(BaseMiddleware):
 
             if isinstance(event, ErrorEvent):
                 try:
+                    safe_error = filter_sensitive_data(str(e))
                     await event.bot.send_message(
                         chat_id=settings.owner_id,
                         text=f"⚠️ <b>Bot Kicked</b>\n\n"
                              f"Bot was kicked from a chat or blocked by a user.\n"
                              f"{chat_info}"
-                             f"Error: {str(e)}\n\n"
+                             f"Error: {safe_error}\n\n"
                              f"ℹ️ Settings preserved in database."
                     )
                 except Exception:
@@ -46,13 +48,15 @@ class ErrorHandlerMiddleware(BaseMiddleware):
             
             return None
         except Exception as e:
-            logger.error(f"Error in handler: {e}", exc_info=True)
+            safe_error = filter_sensitive_data(str(e))
+            logger.error(f"Error in handler: {safe_error}", exc_info=True)
 
             if isinstance(event, ErrorEvent):
                 try:
+                    safe_error_filtered = filter_sensitive_data(str(e))
                     await event.bot.send_message(
                         chat_id=settings.owner_id,
-                        text=f"🚨 <b>API Error</b>\n\n{str(e)}"
+                        text=f"🚨 <b>API Error</b>\n\n{safe_error_filtered}"
                     )
                 except Exception:
                     pass

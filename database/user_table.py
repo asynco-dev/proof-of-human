@@ -82,7 +82,6 @@ async def add_user(
         if result is None:
             logger.error(f"[UserTable] Failed to retrieve user {user_id} after insert")
             raise RuntimeError(f"Database inconsistency: user {user_id} was inserted but not found")
-        pass
         return result
 
 

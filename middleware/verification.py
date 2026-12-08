@@ -11,7 +11,8 @@ from database.captcha_table import get_captchas_for_user, delete_captcha
 from database.chat_table import get_chat
 from utils.captcha import send_captcha
 from utils.time_helpers import get_timestamp, is_expired
-from utils.helpers import is_bot_admin
+from utils.helpers import is_bot_admin, delete_message_safe
+from utils.securify_logs import filter_sensitive_data
 
 
 # Сервисные типы сообщений, которые нужно игнорировать
@@ -155,17 +156,27 @@ class VerificationMiddleware(BaseMiddleware):
             for expired_captcha in expired_captchas:
                 # Удаляем сообщение капчи
                 try:
-                    await bot.delete_message(chat_id=chat.id, message_id=expired_captcha.captcha_message_id)
-                except (TelegramForbiddenError, TelegramBadRequest, Exception):
+                    delete_message_safe(
+                        bot=bot,
+                        chat_id=chat.id,
+                        message_id=expired_captcha.captcha_message_id,
+                        log_context=f"expired_captcha_id={expired_captcha.captcha_id}"
+                    )
+                except Exception:
                     pass
-                
+
                 # Удаляем сообщение пользователя (если есть)
                 if expired_captcha.captcha_user_message_id:
                     try:
-                        await bot.delete_message(chat_id=chat.id, message_id=expired_captcha.captcha_user_message_id)
-                    except (TelegramForbiddenError, TelegramBadRequest, Exception):
+                        delete_message_safe(
+                            bot=bot,
+                            chat_id=chat.id,
+                            message_id=expired_captcha.captcha_user_message_id,
+                            log_context=f"expired_captcha_id={expired_captcha.captcha_id}, user_message"
+                        )
+                    except Exception:
                         pass
-                
+
                 # Удаляем запись из БД
                 try:
                     await delete_captcha(captcha_id=expired_captcha.captcha_id)

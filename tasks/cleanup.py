@@ -3,6 +3,8 @@ from aiosqlite import connect
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
 from logs.logger import logger
+from utils.helpers import delete_message_safe
+from utils.securify_logs import filter_sensitive_data
 from config import BASE_PATH
 from database.captcha_table import delete_captcha
 from utils.time_helpers import get_timestamp
@@ -46,10 +48,15 @@ async def cleanup_expired_captchas(bot: Bot, stop_event: asyncio.Event) -> None:
                 # Удаляем сообщение капчи
                 captcha_deleted = False
                 try:
-                    await bot.delete_message(chat_id=captcha_chat_id, message_id=captcha_message_id)
+                    await delete_message_safe(
+                        bot=bot,
+                        chat_id=captcha_chat_id,
+                        message_id=captcha_message_id,
+                        log_context=f"captcha_id={captcha_id}"
+                    )
                     captcha_deleted = True
-                except (TelegramForbiddenError, TelegramBadRequest, Exception) as e:
-                    error_msg = str(e)
+                except Exception as e:
+                    error_msg = filter_sensitive_data(str(e))
                     logger.error(
                         f"[Cleanup] Error deleting captcha message: "
                         f"captcha_id={captcha_id}, chat_id={captcha_chat_id}, message_id={captcha_message_id}, "
@@ -67,10 +74,15 @@ async def cleanup_expired_captchas(bot: Bot, stop_event: asyncio.Event) -> None:
                 user_message_deleted = False
                 if captcha_user_message_id:
                     try:
-                        await bot.delete_message(chat_id=captcha_chat_id, message_id=captcha_user_message_id)
+                        await delete_message_safe(
+                            bot=bot,
+                            chat_id=captcha_chat_id,
+                            message_id=captcha_user_message_id,
+                            log_context=f"captcha_id={captcha_id}, user_message"
+                        )
                         user_message_deleted = True
-                    except (TelegramForbiddenError, TelegramBadRequest, Exception) as e:
-                        error_msg = str(e)
+                    except Exception as e:
+                        error_msg = filter_sensitive_data(str(e))
                         logger.error(
                             f"[Cleanup] Error deleting user message: "
                             f"captcha_id={captcha_id}, chat_id={captcha_chat_id}, user_message_id={captcha_user_message_id}, "

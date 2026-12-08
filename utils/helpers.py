@@ -2,7 +2,7 @@ from datetime import datetime
 from aiogram import Bot
 from aiogram.types import Chat, CallbackQuery
 from aiogram.enums import ChatMemberStatus
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from logs.logger import logger
 
 
@@ -86,3 +86,41 @@ async def safe_callback_answer(callback: CallbackQuery, text: str = "", show_ale
             pass
         else:
             raise
+
+
+# ~~~~ SAFE MESSAGE DELETION ~~~~
+async def delete_message_safe(bot: Bot, chat_id: int, message_id: int, log_context: str = "") -> bool:
+    """
+    Безопасное удаление сообщения с обработкой известных ошибок Telegram.
+
+    Параметры:
+        bot (Bot): экземпляр бота
+        chat_id (int): Telegram ID чата
+        message_id (int): Telegram ID сообщения
+        log_context (str): дополнительный контекст для логов
+
+    Возвращает:
+        bool: True если сообщение удалено успешно, False если удалить невозможно (не найдено, нет прав и т.д.)
+    """
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        return True
+    except TelegramBadRequest as e:
+        error_msg = str(e).lower()
+        # Известные случаи, когда удаление невозможно - не считаем критичным
+        if "message to delete not found" in error_msg:
+            logger.info(f"[Delete] Message already deleted: {log_context}")
+            return False
+        if "message can't be deleted" in error_msg:
+            logger.info(f"[Delete] Cannot delete message (permissions/time): {log_context}")
+            return False
+        if "message_id_invalid" in error_msg:
+            logger.info(f"[Delete] Invalid message ID: {log_context}")
+            return False
+        raise
+    except TelegramForbiddenError:
+        logger.info(f"[Delete] Forbidden: {log_context}")
+        return False
+
+
+__all__ = ["is_admin", "is_bot_admin", "get_chat_title", "safe_callback_answer", "delete_message_safe"]
