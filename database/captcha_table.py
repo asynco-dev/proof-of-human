@@ -172,8 +172,14 @@ async def delete_all_captchas_for_user(captcha_user_id: int, captcha_chat_id: in
 # ~~~~ STATISTICS ~~~~
 async def get_captchas_count() -> int:
     """Получить количество активных капч"""
+    # Import lazily because utils imports this module when the package loads.
+    from utils.time_helpers import get_timestamp
+
     async with connect(BASE_PATH) as db:
-        cursor = await db.execute("SELECT COUNT(*) FROM captcha_table")
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM captcha_table WHERE captcha_expires_at > ?",
+            (get_timestamp(),),
+        )
         result = await cursor.fetchone()
         return result[0] if result else 0
 

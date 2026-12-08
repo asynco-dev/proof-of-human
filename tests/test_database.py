@@ -189,9 +189,18 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
         self.sql("UPDATE captcha_table_new SET captcha_payload = 'another-payload'")
         await self.captcha.migrate_captcha_table_v2()
-        self.assertEqual(await self.captcha.get_captchas_count(), 2)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM captcha_table"), [(2,)])
         self.assertTrue(self.sql("PRAGMA index_info(legacy_payload_index)"))
         self.assert_captcha_schema()
+
+    async def test_captcha_count_only_includes_rows_expiring_after_now(self):
+        await self.captcha.create_db()
+        now = "2026-12-08 12:00:00"
+        for expiry in ("2026-12-08 12:00:01", "2026-12-08 11:59:59", now, "", None):
+            self.sql("INSERT INTO captcha_table (captcha_expires_at) VALUES (?)", (expiry,))
+
+        with patch("utils.time_helpers.get_timestamp", return_value=now):
+            self.assertEqual(await self.captcha.get_captchas_count(), 1)
 
     async def test_attempt_increments_return_their_own_updates(self):
         await self.captcha.create_db()
