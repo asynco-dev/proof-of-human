@@ -36,8 +36,7 @@ logs/*
 !logs/*.py
 
 # Database (runtime data)
-database/base/*.db
-database/base/*.db-journal
+database/base/
 *.sqlite
 *.sqlite3
 *.db

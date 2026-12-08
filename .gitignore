@@ -4,8 +4,7 @@
 .env.*.local
 
 # Database
-database/base/*.db
-database/base/*.db-journal
+/database/base/
 *.sqlite
 *.sqlite3
 *.db
